@@ -51,8 +51,8 @@
  * se a imagem não for de ouvido, o resultado dele é descartado.
  */
 
-import { classifyOtoscopy } from "./otoscopy";
-import type { OtoscopyResult } from "./otoscopy";
+import { classifyOtoscopy } from "./otoscopy.js";
+import type { OtoscopyResult } from "./otoscopy.js";
 
 const SYSTEM_PROMPT = [
   "Você é um assistente que descreve fotos do interior do ouvido em português,",
