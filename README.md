@@ -68,8 +68,28 @@ não mostrar imagem em ~10 segundos, use o modo galeria — ele sempre funciona.
   `.github/workflows/android.yml` compila o APK (`assembleDebug`) e publica
   como artefato. Baixe em **Actions → último run → Artifacts → app-debug**.
 - **No PC, com Android Studio:** abra a pasta `android/`, sincronize o
-  Gradle e rode no celular (`Run`). Requer JDK 17 e Android SDK plataforma 36.
+  Gradle e rode no celular (`Run`). Requer JDK 17 e Android SDK plataforma 35.
 - **No celular:** instale o APK e permita "instalar apps desconhecidos" se o Android pedir.
+
+### Correção do build (04/12/2026)
+
+Os 6 primeiros runs do Actions falharam no passo "Set up Android SDK":
+a ação `android-actions/setup-android@v3` está desatualizada/quebrada e
+morre em ~12s, antes do Gradle rodar. O workflow atual
+(`.github/workflows/android.yml`) não usa mais essa ação: ele baixa o
+`commandlinetools` do Google e instala o SDK com `sdkmanager`
+(`platform-tools`, `platforms;android-35`, `build-tools;35.0.0`).
+
+De quebra, o `compileSdk`/`targetSdk` baixou de **36 para 35**: o AGP
+8.5.2 não suporta o SDK 36 (ele pede AGP 8.6+), e o código não usa nada
+da API 36. Também foi criado o `android/app/proguard-rules.pro`
+(referenciado no build release, mas o arquivo não existia).
+
+> ⚠️ O arquivo `.github/workflows/android.yml` **não pode ser enviado
+> pela API do GitHub** (a integração não tem permissão de workflow). Para
+> atualizar o workflow, edite o arquivo direto no site do GitHub
+> (ou cole o conteúdo novo por cima do antigo) — o push dispara o build
+> sozinho.
 
 ## Configurar o backend na Vercel
 
