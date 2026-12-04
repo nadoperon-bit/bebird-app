@@ -451,7 +451,7 @@ async function interpretWithFallbacks(
   const all429 = attempts.length > 0 && attempts.every((a) => a.status === 429);
   const err: any = new Error(
     all429
-      ? "Todos os provedores configurados estouraram a cota gratuita do dia. Tente de novo amanhã ou configure outra chave gratuita."
+      ? "Todos os provedores configurados recusaram por limite de uso gratuito (limite por minuto ou cota do dia). Espere ~1 minuto e tente de novo; se persistir, tente amanhã ou configure outra chave gratuita."
       : "Todos os provedores configurados falharam. Verifique se as chaves estão certas na Vercel.",
   );
   err.status = all429 ? 429 : 502;
