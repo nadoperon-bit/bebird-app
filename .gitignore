@@ -1,0 +1,16 @@
+# Secrets / local config — NUNCA commitar chaves
+.env
+.env.local
+*.keystore
+*.jks
+local.properties
+# Android / Gradle
+.gradle/
+build/
+android/app/build/
+android/.gradle/
+*.iml
+.DS_Store
+# Node / Vercel
+node_modules/
+.vercel/
