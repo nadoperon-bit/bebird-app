@@ -1,0 +1,1 @@
+{"description":"Backend Vercel do Bebird App: interpreta fotos do ouvido com modelos de visão gratuitos (Groq → OpenRouter :free → Gemini).","name":"bebird-app","private":true,"scripts":{"typecheck":"tsc --noEmit --skipLibCheck api/interpret.ts api/otoscopy.ts || true"},"type":"module","version":"0.2.0"}
