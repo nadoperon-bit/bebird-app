@@ -1,8 +1,13 @@
 /**
  * POST /api/interpret — interpreta uma foto do ouvido.
  *
- * TUDO GRATUITO, sem cartão. O backend tenta os provedores nesta ordem
- * (para no primeiro que responder) e diz no JSON qual foi usado:
+ * PASSO 1 (PRIMÁRIO): classificador ResNet50 do fikbaba/otitis-ai
+ * (Hugging Face Space, MIT) — ver api/otoscopy.ts. Ele roda ANTES do
+ * VLM e o resultado (categoria + confiança + probabilidades) entra
+ * como contexto no prompt do VLM, para dar mais contexto à API. Se o
+ * Space estiver dormindo, ele devolve null e o VLM responde sozinho.
+ *
+ * PASSO 2: VLM gratuito, nesta ordem (para no primeiro que responder):
  *
  *  1. Groq (PRIMÁRIO) — env GROQ_API_KEY, modelo qwen/qwen3.8-27b
  *     (único modelo de visão no free tier da Groq; limites relatados:
@@ -20,6 +25,7 @@
  *     Limite por dia varia por projeto — confira no AI Studio.
  *
  * A Meta Model API (paga) foi REMOVIDA da v2: nada aqui depende dela.
+ * TUDO GRATUITO, sem cartão. O classificador também é gratuito.
  *
  * Entrada (uma das duas):
  *  - multipart/form-data, campo `image` (arquivo JPEG/PNG)
@@ -27,7 +33,13 @@
  *
  * Saída: { "ok": true, "interpretation": "...", "warnings": [...],
  *          "provider": "groq", "model": "qwen/qwen3.8-27b",
- *          "fallbackUsed": false, "otoscopy": null }
+ *          "fallbackUsed": false,
+ *          "otoscopy": { "label": "Earwax", "confidence": 0.92,
+ *                        "probabilities": {...}, "model": "resnet50",
+ *                        "source": "fikbaba/otitis-ai" },
+ *          "otoscopyReason": null }
+ * Se o classificador não respondeu (Space dormindo) ou a imagem não
+ * for de ouvido, `otoscopy` é null e `otoscopyReason` explica o porquê.
  * Erros:  503 quando NENHUMA chave está configurada; 400 sem imagem;
  *         429 quando todos os provedores configurados estouraram a cota
  *         do dia; 502 quando os provedores falharam por outro motivo.
@@ -35,9 +47,12 @@
  * As chaves são lidas SOMENTE de process.env — nunca commite chave.
  * Supabase é OPCIONAL: sem SUPABASE_URL/SUPABASE_SERVICE_ROLE_KEY o endpoint
  * funciona normalmente, só não salva o histórico.
- * O campo `otoscopy` é o ponto de integração do classificador de otoscopia
- * (ver api/otoscopy.ts e docs/otoscopy-models.md): hoje é null.
+ * O classificador é um sinal AUXILIAR: nunca é diagnóstico sozinho e,
+ * se a imagem não for de ouvido, o resultado dele é descartado.
  */
+
+import { classifyOtoscopy } from "./otoscopy";
+import type { OtoscopyResult } from "./otoscopy";
 
 const SYSTEM_PROMPT = [
   "Você é um assistente que descreve fotos do interior do ouvido em português,",
@@ -50,11 +65,24 @@ const SYSTEM_PROMPT = [
   "a um médico (otorrinolaringologista).",
   "Se a imagem não mostrar um ouvido ou estiver escura/desfocada demais para",
   "avaliar, diga isso claramente e peça uma foto melhor.",
+  "IMPORTANTE: se a imagem NÃO mostrar o interior de um ouvido (por exemplo,",
+  "foto de uma caixa, de um objeto ou de uma pessoa), comece a sua resposta",
+  "com exatamente [NAO-OUVIDO] e depois explique brevemente o que a imagem",
+  "mostra. Esse marcador será removido antes de a resposta ser exibida —",
+  "nunca escreva [NAO-OUVIDO] no meio ou no fim da resposta.",
   "Responda em no máximo 6 frases curtas.",
 ].join(" ");
 
 const USER_PROMPT =
   "Descreva o que você vê nesta foto do interior do ouvido, em linguagem simples. Sem diagnóstico médico.";
+
+const OTOSCOPY_CONTEXT_HEADER =
+  "Sinal auxiliar de um classificador treinado em imagens otoscópicas " +
+  "(ResNet50, dataset Chile, 4 categorias: CSOM, Earwax, Myringosclerosis, Normal). " +
+  "Pondere esse sinal junto com o que VOCÊ vê na imagem, mas NÃO o repita como " +
+  "diagnóstico: se o que você vê contradiz o classificador, descreva o que você vê " +
+  "e diga que o sinal do classificador parece não bater com a imagem. " +
+  "Se a imagem não mostrar um ouvido, ignore COMPLETAMENTE esse sinal.";
 
 const DISCLAIMER =
   "Isto não é um diagnóstico médico. Se algo parecer fora do normal, mostre a foto a um médico.";
@@ -68,12 +96,30 @@ type ImageInput = { bytes: Buffer; mime: string };
 
 type Attempt = { provider: string; model: string; status: number; error: string };
 
-type OtoscopyResult = {
-  category: string;
-  confidence: number;
-  model: string;
-  note: string;
-} | null;
+/**
+ * Monta o prompt do usuário com o sinal do classificador (quando há).
+ * `otoscopy` é null quando o Space dormiu ou a imagem não é de ouvido.
+ */
+function buildUserPrompt(otoscopy: OtoscopyResult): string {
+  if (!otoscopy) return USER_PROMPT;
+  const probs = Object.entries(otoscopy.probabilities)
+    .map(([k, v]) => `${k}: ${Math.round(v * 100)}%`)
+    .join(", ");
+  return (
+    `${USER_PROMPT}\n\n${OTOSCOPY_CONTEXT_HEADER}\n` +
+    `Classificador ResNet50: categoria mais provável "${otoscopy.label}" ` +
+    `(confiança ${Math.round(otoscopy.confidence * 100)}%). ` +
+    `Probabilidades: ${probs}.`
+  );
+}
+
+/** Detecta se o VLM disse que a imagem não é de ouvido. */
+function isNotEarPhoto(text: string): boolean {
+  if (/\[NAO-OUVIDO\]/i.test(text)) return true;
+  return /não mostra (o interior d)?o ouvido|não é (uma )?foto d[eo] ouvido|não é um ouvido|apenas a embalagem|só a embalagem/i.test(
+    text,
+  );
+}
 
 function json(res: any, status: number, body: unknown) {
   res.status(status).setHeader("Content-Type", "application/json");
@@ -168,10 +214,12 @@ async function callOpenAICompatible(
   apiKey: string,
   model: string,
   dataUrl: string,
+  userPrompt: string,
+  timeoutMs = 55_000,
   extraHeaders: Record<string, string> = {},
 ): Promise<string> {
   const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 55_000);
+  const timeout = setTimeout(() => controller.abort(), timeoutMs);
   try {
     const response = await fetch(`${base.replace(/\/$/, "")}/chat/completions`, {
       method: "POST",
@@ -188,7 +236,7 @@ async function callOpenAICompatible(
           {
             role: "user",
             content: [
-              { type: "text", text: USER_PROMPT },
+              { type: "text", text: userPrompt },
               { type: "image_url", image_url: { url: dataUrl } },
             ],
           },
@@ -235,9 +283,11 @@ async function callGemini(
   apiKey: string,
   model: string,
   image: ImageInput,
+  userPrompt: string,
+  timeoutMs = 55_000,
 ): Promise<string> {
   const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 55_000);
+  const timeout = setTimeout(() => controller.abort(), timeoutMs);
   try {
     const response = await fetch(
       `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`,
@@ -252,7 +302,7 @@ async function callGemini(
           contents: [
             {
               parts: [
-                { text: USER_PROMPT },
+                { text: userPrompt },
                 {
                   inline_data: {
                     mime_type: image.mime,
@@ -316,7 +366,11 @@ const GEMINI_MODELS = ["gemini-2.5-flash", "gemini-3-flash", "gemini-3.5-flash-l
  * - 429 (cota do dia): tenta o próximo modelo/provedor (a cota é por modelo).
  * - outros erros: tenta o próximo modelo, depois o próximo provedor.
  */
-async function interpretWithFallbacks(image: ImageInput): Promise<{
+async function interpretWithFallbacks(
+  image: ImageInput,
+  userPrompt: string,
+  timeoutMs = 55_000,
+): Promise<{
   text: string;
   provider: string;
   model: string;
@@ -346,6 +400,8 @@ async function interpretWithFallbacks(image: ImageInput): Promise<{
           groqKey,
           model,
           dataUrl,
+          userPrompt,
+          timeoutMs,
         );
         return { text, provider: "groq", model, fallbackUsed: attempts.length > 0, attempts };
       } catch (err: any) {
@@ -364,6 +420,8 @@ async function interpretWithFallbacks(image: ImageInput): Promise<{
           openrouterKey,
           model,
           dataUrl,
+          userPrompt,
+          timeoutMs,
           {
             "HTTP-Referer": "https://bebird-app.vercel.app",
             "X-Title": "Bebird App",
@@ -381,7 +439,7 @@ async function interpretWithFallbacks(image: ImageInput): Promise<{
   if (geminiKey) {
     for (const model of GEMINI_MODELS) {
       try {
-        const text = await callGemini(geminiKey, model, image);
+        const text = await callGemini(geminiKey, model, image, userPrompt, timeoutMs);
         return { text, provider: "gemini", model, fallbackUsed: true, attempts };
       } catch (err: any) {
         record("gemini", model, err);
@@ -417,9 +475,11 @@ export default async function handler(req: any, res: any) {
           (process.env.SUPABASE_SERVICE_ROLE_KEY ?? process.env.SUPABASE_KEY),
       ),
       otoscopy: {
-        available: false,
-        reason:
-          "Classificador de otoscopia ainda não integrado — ver docs/otoscopy-models.md.",
+        available: true,
+        model: "resnet50",
+        source: "fikbaba/otitis-ai",
+        labels: ["CSOM", "Earwax", "Myringosclerosis", "Normal"],
+        note: "Classificador ResNet50 (Hugging Face Space, MIT) — roda antes do VLM e entra como contexto no prompt. O Space dorme quando inativo: a primeira chamada pode devolver otoscopy null e a seguinte já traz o resultado. Treinado no dataset Chile (880 imagens, Firefly DE500); sem validação ainda em foto Bebird R3. Não é diagnóstico.",
       },
     });
   }
@@ -445,9 +505,25 @@ export default async function handler(req: any, res: any) {
     return json(res, 503, { ok: false, error: NO_KEYS_ERROR });
   }
 
+  // PASSO 1 (PRIMÁRIO): classificador ResNet50 — roda antes do VLM e
+  // entra como contexto no prompt. Nunca quebra a request: se o Space
+  // estiver dormindo, otoscopy é null e o VLM responde sozinho.
+  // A function tem maxDuration 60 s (vercel.json): o classificador tem
+  // orçamento de 40 s e o VLM fica com o restante (mín. 10 s).
+  const startedAt = Date.now();
+  const otoscopyOutcome = await classifyOtoscopy(image);
+  let otoscopy: OtoscopyResult = otoscopyOutcome.result;
+  let otoscopyReason: string | null = otoscopyOutcome.reason;
+  const elapsedMs = Date.now() - startedAt;
+  const vlmTimeoutMs = Math.max(10_000, Math.min(55_000, 57_000 - elapsedMs));
+
   let result;
   try {
-    result = await interpretWithFallbacks(image);
+    result = await interpretWithFallbacks(
+      image,
+      buildUserPrompt(otoscopy),
+      vlmTimeoutMs,
+    );
   } catch (err: any) {
     const status = typeof err?.status === "number" ? err.status : 502;
     console.error("interpret failed", JSON.stringify(err?.attempts ?? []));
@@ -455,22 +531,31 @@ export default async function handler(req: any, res: any) {
       ok: false,
       error: err?.message ?? "Falha ao interpretar a imagem. Tente de novo.",
       attempts: err?.attempts ?? [],
+      otoscopy,
+      otoscopyReason,
     });
   }
 
-  // Segunda opinião (classificador de otoscopia): hoje retorna null.
-  // Ver api/otoscopy.ts — o ponto de integração está pronto, aguardando
-  // pesos pré-treinados publicados (docs/otoscopy-models.md).
-  const otoscopy: OtoscopyResult = null;
+  // Se o VLM diz que a imagem não é de ouvido, o sinal do classificador
+  // é descartado — ele nunca pode ser exibido como se fosse do ouvido.
+  let interpretation = result.text.replace(/\[NAO-OUVIDO\]\s*/i, "").trim();
+  if (isNotEarPhoto(result.text)) {
+    if (otoscopy) {
+      otoscopyReason =
+        "A imagem não mostra o interior do ouvido — o sinal do classificador foi descartado.";
+    }
+    otoscopy = null;
+  }
 
-  await saveToSupabase(null, result.text);
+  await saveToSupabase(null, interpretation);
   return json(res, 200, {
     ok: true,
-    interpretation: result.text,
+    interpretation,
     warnings: [DISCLAIMER],
     provider: result.provider,
     model: result.model,
     fallbackUsed: result.fallbackUsed,
     otoscopy,
+    otoscopyReason,
   });
 }
