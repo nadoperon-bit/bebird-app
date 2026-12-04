@@ -323,6 +323,51 @@ Ordem de "mais integrável primeiro":
 - `adbik/otitis` (HF, já citado na v2): um `first.pth` de 44 MB, sem
   model card, sem classes, 0 downloads — não usar.
 
+## 5. v3 — ResNet50 INTEGRADO como sinal primário (4 dez 2026, 17:00)
+
+O Leonardo pediu para integrar o ResNet50 **como primário, para dar
+mais contexto à API**. Implementado em `api/otoscopy.ts` +
+`api/interpret.ts` (commit local, no ar na Vercel após redeploy):
+
+- **Como funciona:** o `/api/interpret` roda PRIMEIRO o `classifyOtoscopy()`
+  (POST `https://fikbaba-otitis-ai.hf.space/analyze`, multipart `images` +
+  form `selected_models=resnet`) e passa o resultado — categoria,
+  confiança e probabilidades — como contexto no prompt do VLM (Groq →
+  OpenRouter → Gemini). O VLM pondera o sinal junto com o que ele vê e
+  pode discordar dele; o classificador nunca aparece sozinho como
+  diagnóstico.
+- **Resposta:** `otoscopy: { label, confidence, probabilities, model:
+  "resnet50", source: "fikbaba/otitis-ai" }` ou `otoscopy: null` +
+  `otoscopyReason` quando o Space dormiu ou a imagem não é de ouvido.
+- **Segurança:** se o VLM disser que a imagem não é de ouvido (o
+  backend pede que ele comece a resposta com `[NAO-OUVIDO]`, removido
+  antes de exibir), o resultado do classificador é **descartado**.
+- **Space dormindo:** a function tem `maxDuration` 60 s, então não dá
+  para esperar os ~30–70 s do cold start numa única request. O desenho
+  é: health (6 s) → analyze (30 s); se dormindo, tenta acordar (15 s)
+  e devolve null com o motivo — o VLM responde sozinho e a PRÓXIMA
+  chamada (Space acordado) já traz o classificador.
+- **Testes reais (4 dez 2026, Space acordado, inferência ~0,1 s):**
+
+  | Imagem (dataset Chile, teste) | Esperado | ResNet50 | Confiança |
+  |---|---|---|---|
+  | `images/test/Chronic otitis media/o1.jpg` | csom | **CSOM** | 93,55% |
+  | `images/test/Normal/n1.jpg` | normal | **Normal** | 77,37% |
+  | `images/test/Earwax plug/e1.jpg` | earwax | **Earwax** | 92,43% |
+
+  3/3 certos no dataset Chile. **Isso NÃO prova nada sobre foto
+  Bebird R3** — é o mesmo domínio de treino (Firefly DE500, clínico).
+- **Limites que continuam valendo:** acurácia interna ao dataset Chile
+  (880 imagens, 4 classes, sem AOM/OME/otite externa); domain shift
+  total para foto de aparelho de consumo; Space gratuito dorme e pode
+  demorar; sem validação ainda em foto Bebird R3 real.
+- **O que falta:** validar com fotos reais do R3 do Leonardo (é o
+  próximo passo — quando ele testar o app, comparar o `otoscopy.label`
+  com o que o VLM descreve e com o que um médico diria). Alternativa
+  futura, se o Space dormir demais: duplicar o Space só com o ResNet50
+  (precisa de conta HF do usuário) ou empacotar o `.pth` (90 MB) como
+  serviço próprio — ver §4.
+
 ## 4. O que fazer em vez disso (por enquanto)
 
 - A interpretação por VLM gratuito (Groq/OpenRouter/Gemini) já
